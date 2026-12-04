@@ -2,6 +2,9 @@
 
 
 using DataFrames, CSV
+using Statistics
+
+using Plots, StatsBase
 
 #=
     Functions
@@ -187,6 +190,132 @@ function extract_connectivity_analysis(DIR_DATA::String)
 end
 
 
+# Functions for the analysis
+"""
+    combine_histograms(hists) -> NamedTuple(edges, counts, centers)
+
+Suma (concatena) una colección de histogramas alineados al mismo paso.
+- Ignora histogramas vacíos (Float64[]).
+- Si los inicios o pasos difieren, realinea al grid común más fino.
+"""
+
+"""
+    combine_histograms(hists; strict=false) -> NamedTuple(edges, counts, centers)
+
+Suma histogramas que comparten el mismo paso `s` pero pueden tener longitudes
+distintas y/o `edges`/`counts` desalineados.
+
+Reparación integrada:
+- Para cada histograma, se extrae el paso `s` de sus dos primeros bordes
+  (que sí son fiables) y se RECONSTRUYE `edges` a partir de `counts`:
+        edges = a + s*(0:n)   con n = length(counts)
+  → garantiza `length(edges) == length(counts) + 1` siempre.
+
+Opciones:
+- `strict=true`: en vez de reparar, descarta los histogramas cuyo
+  `length(edges) != length(counts) + 1` original (útil para auditar).
+"""
+function combine_histograms(hists; strict::Bool = false)
+    # ── 1. Filtrar vacíos ───────────────────────────────────────────
+    hs = [h for h in hists if !isempty(h.counts)]
+    isempty(hs) && return (edges = Float64[], counts = Int[], centers = Float64[])
+
+    # ── 2. Modo estricto: descartar inconsistentes ANTES de reparar ──
+    if strict
+        bad = filter(h -> length(h.edges) != length(h.counts) + 1, hs)
+        isempty(bad) ||
+            @warn "Excluyendo $(length(bad)) histogramas con edges/counts inconsistentes"
+        hs = filter(h -> length(h.edges) == length(h.counts) + 1, hs)
+        isempty(hs) &&
+            return (edges = Float64[], counts = Int[], centers = Float64[])
+    end
+
+    # ── 3. Paso común (de los dos primeros bordes, siempre fiables) ──
+    steps = [h.edges[2] - h.edges[1] for h in hs]
+    all(≈(steps[1]), steps) ||
+        error("Los histogramas tienen pasos distintos: " *
+              "$(unique(round.(steps, digits = 6)))")
+    s = steps[1]
+
+    # ── 4. REPARACIÓN: reconstruir edges desde counts ────────────────
+    #    Cada histograma queda con length(edges) = length(counts) + 1.
+    repaired = map(hs) do h
+        n     = length(h.counts)
+        a     = h.edges[1]                       # origen del histograma
+        edges = a .+ s .* (0:n)                  # n+1 bordes, EXACTO
+        centers = (edges[1:end-1] .+ edges[2:end]) ./ 2
+        return (edges = edges, counts = h.counts, centers = centers)
+    end
+
+    # Diagnóstico opcional: cuántos se repararon
+    nrep = count(((orig, rep),) -> length(orig.edges) != length(rep.edges),
+                 zip(hs, repaired))
+    nrep > 0 && !strict &&
+        @debug "$(nrep)/$(length(hs)) histogramas tenían edges desalineados; reparados desde counts"
+
+    # ── 5. Grid global: desde el mínimo inicio hasta el máximo fin ───
+    a_glob = minimum(r.edges[1]   for r in repaired)
+    b_glob = maximum(r.edges[end] for r in repaired)
+
+    # Nº de bins = (b_glob - a_glob) / s, con corrección por redondeo
+    nbins = round(Int, (b_glob - a_glob) / s)
+    edges = a_glob .+ s .* (0:nbins)             # nbins + 1 bordes, EXACTO
+
+    total = zeros(Int, nbins)
+
+    # ── 6. Acumular con offsets ──────────────────────────────────────
+    for r in repaired
+        offset = round(Int, (r.edges[1] - a_glob) / s)
+        n      = length(r.counts)
+        # ahora SIEMPRE cabe: offset + n ≤ nbins por construcción
+        total[(offset + 1):(offset + n)] .+= r.counts
+    end
+
+    centers = (edges[1:end-1] .+ edges[2:end]) ./ 2
+    return (edges = edges, counts = total, centers = centers)
+end
+
+
+#=
+function combine_histograms(hists)
+    # 1. Descartar vacíos
+    hs = [h for h in hists if !isempty(h.counts)]
+    isempty(hs) && return (edges = Float64[], counts = Int[], centers = Float64[])
+
+    # 2. Paso común
+    steps = [h.edges[2] - h.edges[1] for h in hs]
+    all(≈(steps[1]), steps) ||
+        error("Pasos distintos: $(unique(round.(steps, digits = 6)))")
+    s = steps[1]
+
+    # 3. Origen y nº de bins — DESDE counts, no desde edges
+    a     = minimum(h.edges[1] for h in hs)
+    nbins = maximum(length(h.counts) for h in hs)   # ← clave
+
+    # 4. Diagnóstico de inconsistencias
+    nbad = count(h -> length(h.edges) != length(h.counts) + 1, hs)
+    nbad > 0 && @warn "$(nbad)/$(length(hs)) histogramas tienen " *
+                     "length(edges) ≠ length(counts)+1; se reconstruyen desde counts"
+
+    # 5. Grid determinista: a, a+s, …, a+nbins*s
+    edges = a .+ s .* (0:nbins)
+    total = zeros(Int, nbins)
+
+    # 6. Sumar con offsets, truncando si algún histograma se sale
+    for h in hs
+        offset = round(Int, (h.edges[1] - a) / s)
+        n      = length(h.counts)
+        if offset + n > nbins
+            @warn "Histograma excede el grid; truncando (offset=$offset, n=$n, nbins=$nbins)"
+            n = nbins - offset
+        end
+        total[(offset+1):(offset+n)] .+= h.counts[1:n]
+    end
+
+    centers = (edges[1:end-1] .+ edges[2:end]) ./ 2
+    return (edges = edges, counts = total, centers = centers)
+end
+=#
 
 #=
     Script
@@ -200,8 +329,6 @@ DIR_SAVE = joinpath(DIR_MAIN,"figures");
 
 # Paths and directories
 df_group=extract_connectivity_analysis(DIR_DATA);
-
-#=
 
 # Select the categories that define a system
 categories_system=[:phi,:chi_4,:temp,:damp,:tstep];
@@ -225,5 +352,25 @@ df_experiment = df_experiments[1];
     df_system = df_systems[1];
 
         # Group by time instant
-        df_time = groupby(df_system,:time_instant)
-=#
+        df_time = groupby(df_system,:time_instant);
+
+hists = df_time[end].hist_dist_euclidean
+hists_combine = combine_histograms(hists)
+
+
+        # Comparar: cada histograma como línea fina + el combinado como barras
+p = plot(legend = false, xlabel = "x", ylabel = "conteo")
+
+bar!(p, hists_combine.centers, hists_combine.counts, alpha = 0.7, color = :steelblue,
+     bar_width = 1.3, label = "combinado")
+
+
+for h in hists
+    bar!(p, h.centers, h.counts, alpha = 0.2, color = :gray, bar_width = 1.2)
+end
+display(p)
+
+# Alternativa: usar StatsBase.Histogram (útil para fit, mean, etc.)
+#H = Histogram(hists_combine.edges, hists_combine.counts)
+#mean(H)      # media ponderada
+#std(H)
