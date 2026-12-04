@@ -7,8 +7,52 @@ using DataFrames, CSV
     Functions
 =#
 
+import DataStrings
+
 """
-    convert_from_an(s::Any)
+    parse_datastring(s) -> NamedTuple | nothing
+
+Devuelve `(edges, counts, centers)` si `s` tiene forma de histograma,
+o `nothing` en cualquier otro caso (arreglos planos, vacíos tipados, etc.).
+"""
+function parse_datastring(s::AbstractString)
+    # ⚠️ FORZAR la conversión: DataStrings.DataString es AbstractString,
+    # pero `strip` conserva el subtipo → `match` falla.
+    t = strip(String(s))
+
+    isempty(t) && return nothing
+
+    # Arreglos vacíos tipados: "Float64[]", "Int64[]", "Any[]", "[]", etc.
+    occursin(r"^[A-Za-z_][A-Za-z0-9_]*\[\]$", t) && return nothing
+    t == "[]" && return nothing
+
+    # Histograma: (domain = a:s:b, range = [...])
+    pat = r"^\(domain\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)" *
+          r"\s*:\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"        *
+          r"\s*:\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"        *
+          r"\s*,\s*range\s*=\s*\[([^\]]*)\]\)\s*$"
+
+    m = match(pat, t)
+    m === nothing && return nothing   # ← antes: error, ahora: señal de "no es histograma"
+
+    a  = parse(Float64, m.captures[1])
+    st = parse(Float64, m.captures[2])
+    b  = parse(Float64, m.captures[3])
+
+    edges  = collect(a:st:b)
+    body   = strip(m.captures[4])
+    counts = isempty(body) ? Int[] : parse.(Int, strip.(split(body, ",")))
+
+    length(edges) == length(counts) + 1 ||
+        @warn "Inconsistencia edges=$(length(edges)) vs counts=$(length(counts))"
+
+    centers = (edges[1:end-1] .+ edges[2:end]) ./ 2
+    return (edges = edges, counts = counts, centers = centers)
+end
+
+
+"""
+    convert_from_any(s::Any)
 
 Convierte un `String` a un tipo de datos Julia adecuado, detectando automáticamente si
 representa un número, booleano, `nothing`, `missing`, arreglo, tupla o diccionario.
@@ -36,77 +80,65 @@ convert_from_string("texto")       # "texto" (String)
 Done by deepseek.
 """
 function convert_from_any(s::Any)
-  
-    #println(typeof(s))
 
-    if typeof(s) == Int64
-        return s
+    # ── 0. Passthrough de tipos ya computables ───────────────────────
+    s isa Int64                && return s
+    s isa Float64              && return s
+    s isa Bool                 && return s
+    s isa AbstractVector       && return s
+    s isa AbstractDict         && return s
+    s === nothing              && return nothing
+    s === missing              && return missing
+
+    # ── 0b. DataString → intentar histograma, si no, recursión como String ──
+    if s isa DataStrings.DataString
+        p = try
+            parse_datastring(s)
+        catch err
+            @warn "Error en parse_datastring sobre DataString" exception=err
+            nothing
+        end
+        p !== nothing && return p                    # ✅ es un histograma
+        # No lo es → convertimos a String y seguimos por el flujo normal
+        return convert_from_any(String(s))           # ← clave
     end
 
-    if typeof(s) == Float64
-        return s
-    end
-
+    s isa AbstractString || return s
     s = strip(s)
-    # 1. Casos especiales
-    if s == "nothing"
-        return nothing
-    elseif s == "missing"
-        return missing
-    elseif s == "true"
-        return true
-    elseif s == "false"
-        return false
+
+    # ── 1. Literales ─────────────────────────────────────────────────
+    s == "nothing" && return nothing
+    s == "missing" && return missing
+    s == "true"    && return true
+    s == "false"   && return false
+
+    # ── 2. Números ───────────────────────────────────────────────────
+    try; return parse(Int,     s); catch; end
+    try; return parse(Float64, s); catch; end
+
+    # ── 3. DataString-lookalike que llegó como String puro ───────────
+    if occursin(r"^\(domain\s*=", s) && occursin(r"range\s*=", s)
+        p = parse_datastring(s)
+        p !== nothing && return p
     end
 
-    # 2. Intentar parsear como número (Int, luego Float)
-    try
-        return parse(Int, s)
-    catch
+    # ── 4. Expresiones estructuradas ─────────────────────────────────
+    looks_structured =
+        (startswith(s, '[')     && endswith(s, ']'))    ||
+        (startswith(s, "Dict(") && endswith(s, ')'))    ||
+        (startswith(s, '(')     && endswith(s, ')'))    ||
+        occursin(r"^\w*\[\]$", s)                        # "Float64[]", "Int64[]"
+
+    if looks_structured
         try
-            return parse(Float64, s)
+            return eval(Meta.parse(s))
         catch
         end
     end
 
-    # 3. Intentar evaluar como expresión Julia (arrays, dicts, tuplas, etc.)
-    #    Solo si el string parece una expresión estructurada.
-    #    Para evitar eval peligroso, limitamos a casos que empiecen con '[', 'Dict(', etc.
-    if startswith(s, '[') && endswith(s, ']')
-        try
-            expr = Meta.parse(s)
-            return eval(expr)
-        catch
-        end
-    elseif startswith(s, "Dict(") && endswith(s, ')')
-        try
-            expr = Meta.parse(s)
-            return eval(expr)
-        catch
-        end
-    elseif startswith(s, '(') && endswith(s, ')')
-        try
-            expr = Meta.parse(s)
-            return eval(expr)
-        catch
-        end
-    end
-
-
-    # 3. Intentar evaluar como expresión Julia
-    #    Esto cubre arrays, dicts, tuplas, y también Float64[] (arreglos vacíos tipados)
-    try
-        expr = Meta.parse(s)
-        return eval(expr)
-    catch
-        @warn "No conversion done"
-        return s
-    end
-
-    
-
-    # 4. Si nada funcionó, devolver el string original
-    #return s
+    # ── 5. Fallback ──────────────────────────────────────────────────
+    @warn "No conversion done for: $(repr(s))"
+    return s
 end
 
 """
@@ -143,10 +175,12 @@ function extract_connectivity_analysis(DIR_DATA::String)
     df_files=[CSV.read(joinpath(DIR_DATA,file), DataFrame) for file in files];
 
     # Create one dataframe
-    df_files = reduce(vcat,df_files)
+    df_data = reduce(vcat,df_files)
   
     # Convert the information into computational data
-    df_data = convert_dataframe(df_files)
+    #df_data = convert_dataframe(df_files)
+    foreach(col -> df_data[!, col] = convert_from_any.(df_data[!, col]), names(df_data))
+
 
     return  df_data
 
@@ -166,6 +200,8 @@ DIR_SAVE = joinpath(DIR_MAIN,"figures");
 
 # Paths and directories
 df_group=extract_connectivity_analysis(DIR_DATA);
+
+#=
 
 # Select the categories that define a system
 categories_system=[:phi,:chi_4,:temp,:damp,:tstep];
@@ -190,4 +226,4 @@ df_experiment = df_experiments[1];
 
         # Group by time instant
         df_time = groupby(df_system,:time_instant)
-
+=#

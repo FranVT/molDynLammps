@@ -858,8 +858,6 @@ function connectivity_analysis(l,l_x,l_y,l_z,n_steps, df_dump_timesteps, categor
         # message
         println(file_name," written.")
 
-
-
 end
 
 """
